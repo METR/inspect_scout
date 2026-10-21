@@ -12,6 +12,7 @@ from typing import (
     AsyncIterator,
     Awaitable,
     Callable,
+    Literal,
     Mapping,
     Sequence,
     cast,
@@ -159,6 +160,7 @@ def scan(
     log_level: str | None = None,
     fail_on_error: bool = False,
     dry_run: bool = False,
+    record_input: Literal["copy", "reference"] = "copy",
     **deprecated: Unpack[ScanDeprecatedArgs],
 ) -> Status:
     """Scan transcripts.
@@ -195,6 +197,7 @@ def scan(
             "info", "warning", "error", "critical", or "notset" (defaults to "warning")
         fail_on_error: Re-raise exceptions instead of capturing them in results. Defaults to False.
         dry_run: Don't actually run the scan, just print the spec and return the status. Defaults to False.
+        record_input: How scanner input is recorded in results: a self-contained copy (default), or a reference to the source transcript resolved on read.
         deprecated: Deprecated arguments.
 
     Returns:
@@ -224,6 +227,7 @@ def scan(
             log_level=log_level,
             fail_on_error=fail_on_error,
             dry_run=dry_run,
+            record_input=record_input,
             **deprecated,
         )
     )
@@ -250,6 +254,7 @@ async def scan_async(
     log_level: str | None = None,
     fail_on_error: bool = False,
     dry_run: bool = False,
+    record_input: Literal["copy", "reference"] = "copy",
     **deprecated: Unpack[ScanDeprecatedArgs],
 ) -> Status:
     """Scan transcripts.
@@ -285,6 +290,7 @@ async def scan_async(
             "info", "warning", "error", "critical", or "notset" (defaults to "warning")
         fail_on_error: Re-raise exceptions instead of capturing them in results. Defaults to False.
         dry_run: Don't actually run the scan, just print the spec and return the status. Defaults to False.
+        record_input: How scanner input is recorded in results: a self-contained copy (default), or a reference to the source transcript resolved on read.
         deprecated: Deprecated arguments.
 
     Returns:
@@ -378,7 +384,7 @@ async def scan_async(
     scanjob._model_args = resolved_model_args
     scanjob._model_roles = resolved_model_roles
 
-    scan = await create_scan(scanjob)
+    scan = await create_scan(scanjob, record_input=record_input)
     if dry_run:
         return await _scan_dry_run(scan)
 
@@ -734,6 +740,7 @@ async def _scan_async_inner(
                         job,
                         validation=scan.validation,
                         fail_on_error=fail_on_error,
+                        record_input=scan.spec.options.record_input,
                     )
 
                 prefetch_multiple = 1.0
@@ -1137,10 +1144,11 @@ async def _transcript_for_record(handle: TranscriptHandle) -> ReportInput:
 
 
 def _reference_for_record(
-    handle: TranscriptHandle, scanner: Scanner[Any]
+    transcript: TranscriptHandle | Transcript, scanner: Scanner[Any]
 ) -> ReferenceTranscript:
     # The scanner's own filters, not the shared handle's union, so resolving
     # the reference reproduces exactly what this scanner saw.
+    info = transcript if isinstance(transcript, Transcript) else transcript.info
     config = config_for_scanner(scanner)
     # An unregistered (non-@loader) custom loader has no loader config; fall
     # back to the scanner's declared filters rather than failing the record.
@@ -1150,20 +1158,24 @@ def _reference_for_record(
         else config.content
     )
     return ReferenceTranscript(
-        source_uri=handle.info.source_uri,
-        transcript_id=handle.info.transcript_id,
+        source_uri=info.source_uri,
+        transcript_id=info.transcript_id,
         content_json=content.to_json(),
     )
 
 
-def _stream_error_report(job: ScannerJob, ex: Exception) -> ResultReport:
+def _stream_error_report(
+    job: ScannerJob, ex: Exception, record_input: Literal["copy", "reference"]
+) -> ResultReport:
     """Error report for an exception raised lazily during iteration.
 
     Call it inside the `except`, so that the traceback is the current one.
     """
     union = job.union_transcript
     report_input: ReportInput
-    if isinstance(union, Transcript):
+    if record_input == "reference":
+        report_input = _reference_for_record(union, job.scanner)
+    elif isinstance(union, Transcript):
         report_input = union
     else:
         # The stream raised, so the content is unreadable; record an
@@ -1192,9 +1204,13 @@ async def _ready_report(report: ResultReport) -> ResultReport:
     return report
 
 
-def _error_item(job: ScannerJob, ex: Exception) -> LoaderItemJob:
+def _error_item(
+    job: ScannerJob, ex: Exception, record_input: Literal["copy", "reference"]
+) -> LoaderItemJob:
     """An item whose scan returns the error report for `ex`."""
-    return LoaderItemJob(job, partial(_ready_report, _stream_error_report(job, ex)))
+    return LoaderItemJob(
+        job, partial(_ready_report, _stream_error_report(job, ex, record_input))
+    )
 
 
 def _init_item_context() -> tuple["InspectTranscript", dict[str, ModelUsage]]:
@@ -1221,6 +1237,7 @@ async def _scan_one(
     *,
     validation: dict[str, ValidationSet] | None = None,
     fail_on_error: bool = False,
+    record_input: Literal["copy", "reference"] = "copy",
 ) -> AsyncGenerator[LoaderItemJob, None]:
     """Pull the items of a single scanner's loader over a single transcript.
 
@@ -1235,6 +1252,9 @@ async def _scan_one(
     handle-capable scanner (no materialization); errors raised lazily during
     iteration are contained per-transcript as Error reports. The strategy,
     not this generator, awaits `job.on_complete`.
+
+    `record_input="reference"` records transcript inputs (handle or
+    materialized) as references without serializing them.
     """
     # the code below might get called many times (e.g. if the scanner
     # task message or event or list[message], list[event] or if it has
@@ -1265,7 +1285,7 @@ async def _scan_one(
             except Exception as ex:  # pylint: disable=W0718
                 if fail_on_error:
                     raise
-                yield _error_item(job, ex)
+                yield _error_item(job, ex, record_input)
                 return
             loader_iterations = loader(transcript)
 
@@ -1284,7 +1304,7 @@ async def _scan_one(
             except Exception as ex:  # pylint: disable=W0718
                 if fail_on_error:
                     raise
-                yield _error_item(job, ex)
+                yield _error_item(job, ex, record_input)
                 return
 
             yield LoaderItemJob(
@@ -1297,6 +1317,7 @@ async def _scan_one(
                     usage,
                     validation=validation,
                     fail_on_error=fail_on_error,
+                    record_input=record_input,
                 ),
             )
     finally:
@@ -1314,6 +1335,7 @@ async def _scan_item(
     *,
     validation: dict[str, ValidationSet] | None,
     fail_on_error: bool,
+    record_input: Literal["copy", "reference"],
 ) -> ResultReport | None:
     """Scan one loader item and build its report. None if it has no input ids.
 
@@ -1339,12 +1361,10 @@ async def _scan_item(
         )
         else None
     )
-    report_input: ReportInput
     loader_input: ScannerInput | None = None
     if handle_input is None:
         # mypy can't subtract the protocol, so cast the narrowed value.
         loader_input = cast(ScannerInput, loader_result)
-        report_input = loader_input
 
     try:
         if handle_input is not None:
@@ -1396,46 +1416,57 @@ async def _scan_item(
     # parquet cell is an atomic value, so the transcript has to exist
     # in full at write time. Doing it here -- after the scan, success
     # or error -- keeps it out of memory for the scan itself.
+    # `record_input="reference"` skips all of that (see `_scan_one`).
+    report_input: ReportInput
     if handle_input is not None:
-        try:
-            report_input = await _transcript_for_record(handle_input)
-        except PrerequisiteError:
-            raise
-        except TranscriptTooLargeToRecordError as ex:
-            # A storage limit, not a scan failure, so fail_on_error does
-            # not apply (the parent-side backstop in
-            # `ResultReport.to_df_columns` cannot raise either).
-            logger.warning(
-                "Transcript %s: serialized '%s' is %d bytes, over the "
-                "parquet cell cap; recording a reference to the source "
-                "instead.",
-                ex.transcript_id,
-                ex.cell,
-                ex.size,
-            )
+        if record_input == "reference":
             report_input = _reference_for_record(handle_input, job.scanner)
-        except Exception as ex:  # pylint: disable=W0718
-            if fail_on_error:
+        else:
+            try:
+                report_input = await _transcript_for_record(handle_input)
+            except PrerequisiteError:
                 raise
-            # The scan ran, but its transcript can't be read back for
-            # the record. Keep whatever the scan produced and surface
-            # the read failure as this row's error -- never a clean
-            # result over a reference to unreadable content.
-            report_input = _reference_for_record(handle_input, job.scanner)
-            logger.warning(
-                "Unable to read transcript %s for the result record; "
-                "recording a reference to the source instead.",
-                job.transcript_info.transcript_id,
-                exc_info=True,
-            )
-            if error is None:
-                error = Error(
-                    transcript_id=job.transcript_info.transcript_id,
-                    scanner=job.scanner_name,
-                    error=f"Unable to read transcript for the result record: {ex}",
-                    traceback=traceback.format_exc(),
-                    refusal=False,
+            except TranscriptTooLargeToRecordError as ex:
+                # A storage limit, not a scan failure, so fail_on_error does
+                # not apply (the parent-side backstop in
+                # `ResultReport.to_df_columns` cannot raise either).
+                logger.warning(
+                    "Transcript %s: serialized '%s' is %d bytes, over the "
+                    "parquet cell cap; recording a reference to the source "
+                    "instead.",
+                    ex.transcript_id,
+                    ex.cell,
+                    ex.size,
                 )
+                report_input = _reference_for_record(handle_input, job.scanner)
+            except Exception as ex:  # pylint: disable=W0718
+                if fail_on_error:
+                    raise
+                # The scan ran, but its transcript can't be read back for
+                # the record. Keep whatever the scan produced and surface
+                # the read failure as this row's error -- never a clean
+                # result over a reference to unreadable content.
+                report_input = _reference_for_record(handle_input, job.scanner)
+                logger.warning(
+                    "Unable to read transcript %s for the result record; "
+                    "recording a reference to the source instead.",
+                    job.transcript_info.transcript_id,
+                    exc_info=True,
+                )
+                if error is None:
+                    error = Error(
+                        transcript_id=job.transcript_info.transcript_id,
+                        scanner=job.scanner_name,
+                        error=f"Unable to read transcript for the result record: {ex}",
+                        traceback=traceback.format_exc(),
+                        refusal=False,
+                    )
+    elif record_input == "reference" and isinstance(loader_input, Transcript):
+        report_input = _reference_for_record(loader_input, job.scanner)
+    else:
+        # Not an assert: a loader yielding None is contained above and
+        # this value goes unused, so it must not raise here.
+        report_input = cast(ScannerInput, loader_result)
 
     # always return a result (success or error) if we have type_and_ids
     if type_and_ids is None:
