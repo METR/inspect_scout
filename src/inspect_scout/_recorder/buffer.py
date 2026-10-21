@@ -188,7 +188,9 @@ class RecorderBuffer:
         transcript_error = resolve_metadata_var(transcript.error, "error", m)
         transcript_limit = resolve_metadata_var(transcript.limit, "limit", m)
 
-        transcript_metadata = _transcript_metadata_column(transcript)
+        transcript_metadata = _transcript_metadata_column(
+            transcript, thin=self._spec.options.record_input == "reference"
+        )
         records = [
             cast(
                 dict[str, str | bool | int | float | None],
@@ -692,7 +694,13 @@ _SERIALIZED_INPUT_COLUMNS = frozenset({"input", "input_data"})
 """Columns `ResultReport.to_df_columns` fills with pre-serialized UTF-8 JSON."""
 
 
-def _transcript_metadata_column(transcript: TranscriptInfo) -> Any:
+def _transcript_metadata_column(transcript: TranscriptInfo, *, thin: bool) -> Any:
+    if thin:
+        # A reference scan: the source transcript holds the full metadata, so skip
+        # serializing it at all (it can be gigabytes).
+        return _normalize_scalar(
+            "transcript_metadata", _thin_metadata(transcript.metadata)
+        )
     serialized = _normalize_scalar("transcript_metadata", transcript.metadata)
     # Sample metadata can embed whole files; parquet strings must stay under 2 GiB.
     if isinstance(serialized, str) and len(serialized) > TRANSCRIPT_METADATA_MAX_CHARS:
@@ -731,7 +739,12 @@ def _thin_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
                 and len(raw) - sum(map(raw.count, " \t\n\r"))
                 > _JSON_MAX_SHRINK * _THIN_MAX_JSON_CHARS
             )
-            resolved[key] = _THIN_REMOVED if too_big else metadata[key]
+            try:
+                resolved[key] = _THIN_REMOVED if too_big else metadata[key]
+            except RecursionError:
+                # Nested past the JSON decoder's limit (about 1,000 levels on
+                # Python 3.11), so its brackets alone are over 1 KB.
+                resolved[key] = _THIN_REMOVED
         metadata = resolved
     return thin_metadata(metadata)
 
