@@ -132,10 +132,9 @@ def test_scan_batch_default(
     assert not results_dir.exists()
     assert status.spec.options.max_transcripts == case.expected_cap
     assert status.spec.model is not None
-    assert status.spec.model.config.max_connections == (
-        case.connections if case.connections is not None else case.expected_cap
-    )
+    # The spec records the model's and the scan's own configs, which carry only an
+    # explicit `max_connections`: the default is resolved after the model and
+    # applied to the active config (see `resolve_connection_limit`).
+    assert status.spec.model.config.max_connections == case.connections
     assert status.spec.generate_config is not None
-    assert status.spec.generate_config.max_connections == (
-        case.connections if case.connections is not None else case.expected_cap
-    )
+    assert status.spec.generate_config.max_connections == case.connections
