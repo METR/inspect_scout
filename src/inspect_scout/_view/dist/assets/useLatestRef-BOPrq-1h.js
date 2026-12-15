@@ -1,3 +1,2 @@
-version https://git-lfs.github.com/spec/v1
-oid sha256:29c2604778a21167c5a27255ead5dacd3b0724573ffe2d6bd466307119a4133f
-size 332
+import{i as e}from"./rolldown-runtime-9C0vUP4u.js";import{n as t,t as n}from"./compiler-runtime-DBAhg4s8.js";var r=n(),i=e(t(),1);function a(e){let t=(0,r.c)(2),n=(0,i.useRef)(e),a;return t[0]===e?a=t[1]:(a=()=>{n.current=e},t[0]=e,t[1]=a),(0,i.useLayoutEffect)(a),n}export{a as t};
+//# sourceMappingURL=useLatestRef-BOPrq-1h.js.map
