@@ -6278,6 +6278,17 @@
             ],
             "title": "Traceback Ansi"
           },
+          "utility": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Utility"
+          },
           "uuid": {
             "anyOf": [
               {
