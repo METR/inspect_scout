@@ -87,7 +87,9 @@ class _ParquetStreamContextManager:
         self,
         parquet_path: str,
         transcript_id: str,
+        available: set[str],
     ) -> None:
+        self._available = available
         self._parquet_path = parquet_path
         self._transcript_id = transcript_id
         self._conn: duckdb.DuckDBPyConnection | None = None
@@ -127,57 +129,20 @@ class _ParquetStreamContextManager:
         """Stream JSON chunks from DuckDB query result."""
         assert self._conn is not None
 
-        try:
-            sql = (
-                "SELECT messages, events, events_data, timelines"
-                " FROM read_parquet(?, union_by_name=true)"
-                " WHERE transcript_id = ?"
-            )
-            result = self._conn.execute(
-                sql,
-                [escape_duckdb_glob(self._parquet_path), self._transcript_id],
-            ).fetchone()
-        except duckdb.BinderException:
-            # Old file missing events_data/timelines columns — retry without
-            try:
-                sql = (
-                    "SELECT messages, events, events_data"
-                    " FROM read_parquet(?, union_by_name=true)"
-                    " WHERE transcript_id = ?"
-                )
-                result = self._conn.execute(
-                    sql,
-                    [escape_duckdb_glob(self._parquet_path), self._transcript_id],
-                ).fetchone()
-            except duckdb.BinderException:
-                try:
-                    sql = (
-                        "SELECT messages, events"
-                        " FROM read_parquet(?, union_by_name=true)"
-                        " WHERE transcript_id = ?"
-                    )
-                    result = self._conn.execute(
-                        sql,
-                        [
-                            escape_duckdb_glob(self._parquet_path),
-                            self._transcript_id,
-                        ],
-                    ).fetchone()
-                except duckdb.BinderException:
-                    result = None
-
-        messages_json: str | None = None
-        events_json: str | None = None
-        events_data_json: str | None = None
-        timelines_json: str | None = None
-
-        if result:
-            messages_json = result[0]
-            events_json = result[1]
-            if len(result) > 2:
-                events_data_json = result[2]
-            if len(result) > 3:
-                timelines_json = result[3]
+        columns = ", ".join(
+            quote_identifier(name) if name in self._available else "NULL"
+            for name in ("messages", "events", "events_data", "timelines")
+        )
+        result = self._conn.execute(
+            f"SELECT {columns} FROM read_parquet(?) WHERE transcript_id = ?",
+            [escape_duckdb_glob(self._parquet_path), self._transcript_id],
+        ).fetchone()
+        messages_json, events_json, events_data_json, timelines_json = result or (
+            None,
+            None,
+            None,
+            None,
+        )
 
         yield b'{"messages": '
         if messages_json:
@@ -648,25 +613,21 @@ class ParquetTranscriptsDB(TranscriptsDB):
             return transcript_ids
 
     def _get_content_size(self, full_path: str, transcript_id: str) -> int:
-        """Get decompressed size of messages+events+events_data columns for a transcript."""
+        """Count UTF-8 bytes across the transcript's stored content columns."""
         assert self._conn is not None
-        try:
-            result = self._conn.execute(
-                """
-                SELECT COALESCE(LENGTH(messages), 0) + COALESCE(LENGTH(events), 0)
-                     + COALESCE(LENGTH(events_data), 0)
-                FROM read_parquet(?) WHERE transcript_id = ?
-                """,
-                [escape_duckdb_glob(full_path), transcript_id],
-            ).fetchone()
-        except duckdb.BinderException:
-            result = self._conn.execute(
-                """
-                SELECT COALESCE(LENGTH(messages), 0) + COALESCE(LENGTH(events), 0)
-                FROM read_parquet(?) WHERE transcript_id = ?
-                """,
-                [escape_duckdb_glob(full_path), transcript_id],
-            ).fetchone()
+        columns = CONTENT_COLUMNS.intersection(
+            self._get_available_content_columns(full_path)
+        )
+        if not columns:
+            return 0
+        size = " + ".join(
+            f"COALESCE(strlen({quote_identifier(column)}), 0)"
+            for column in sorted(columns)
+        )
+        result = self._conn.execute(
+            f"SELECT {size} FROM read_parquet(?) WHERE transcript_id = ?",
+            [escape_duckdb_glob(full_path), transcript_id],
+        ).fetchone()
         return result[0] if result else 0
 
     @override
@@ -927,7 +888,11 @@ class ParquetTranscriptsDB(TranscriptsDB):
         content_size = self._get_content_size(full_path, t.transcript_id)
 
         return TranscriptMessagesAndEvents(
-            data=_ParquetStreamContextManager(full_path, t.transcript_id),
+            data=_ParquetStreamContextManager(
+                full_path,
+                t.transcript_id,
+                self._get_available_content_columns(full_path),
+            ),
             compression_method=None,
             uncompressed_size=content_size,
         )

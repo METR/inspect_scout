@@ -63,7 +63,7 @@ from .._transcript.transcripts import Transcripts
 from .._util import constants as constants_mod
 from .._util.caching_async_zip import CachingAsyncZipReader
 from .._util.constants import TRANSCRIPT_SOURCE_EVAL_LOG
-from .caching import samples_df_with_caching
+from .caching import samples_df_with_caching, samples_df_with_caching_async
 from .database.database import TranscriptsView
 from .database.schema import reserved_columns
 from .handle import (
@@ -301,7 +301,7 @@ class EvalLogTranscriptsView(TranscriptsView):
             if isinstance(self._logs_input, pd.DataFrame):
                 df = self._logs_input
             else:
-                df = _index_logs(self._logs_input)
+                df = await _index_logs_async(self._logs_input)
 
             # Guard: zero-column DataFrames produce invalid SQL
             # (e.g. eval logs with no samples). Set the empty flag and
@@ -808,6 +808,21 @@ def _index_logs(logs: Logs) -> pd.DataFrame:
             return df
 
         return samples_df_with_caching(read_samples, logs)
+
+
+async def _index_logs_async(logs: Logs) -> pd.DataFrame:
+    """`_index_logs` awaiting the log expansion rather than nesting it."""
+    from inspect_scout._display._display import display
+
+    with display().text_progress("Indexing", True) as progress:
+
+        def read_samples(path: str) -> pd.DataFrame:
+            with trace_action(logger, "Scout Eval Log Index", f"Indexing {path}"):
+                df = _read_samples([path])
+            progress.update(path)
+            return df
+
+        return await samples_df_with_caching_async(read_samples, logs)
 
 
 def _read_samples(paths: list[str]) -> pd.DataFrame:

@@ -10,6 +10,7 @@ from inspect_ai._util.json import to_json_str_safe
 from inspect_ai.log import expand_events
 from upath import UPath
 
+from ._query import Column, Query
 from ._recorder.factory import scan_recorder_type_for_location
 from ._recorder.file import LazyScannerMapping, _cast_value_column
 from ._recorder.recorder import (
@@ -18,20 +19,34 @@ from ._recorder.recorder import (
     ScanResultsDF,
     Status,
 )
-from ._transcript.factory import transcripts_from
+from ._transcript.database.factory import transcripts_view
 from ._transcript.json.reducer import (
     ATTACHMENT_PREFIX,
     ATTACHMENT_PREFIX_LEN,
     ATTACHMENT_REF_LEN,
 )
 from ._transcript.types import Transcript, TranscriptContent
+from ._transcript.util import filter_transcript
 from ._validation.validate import is_positive_value
 
 logger = getLogger(__name__)
 
 
+def _cell(row: "Mapping[str, Any] | pd.Series[Any]", column: str) -> Any:
+    """A row's value, reading the NA or NaN a DataFrame row holds for NULL as None."""
+    value = row.get(column)
+    return None if pd.api.types.is_scalar(value) and pd.isna(value) else value
+
+
+class _InputReferenceNotFound(ValueError):
+    """The selected source has no matching transcript."""
+
+
 async def resolve_input_reference(
-    row: Mapping[str, Any], transcripts: str | None = None
+    row: Mapping[str, Any],
+    transcripts: str | None = None,
+    *,
+    max_bytes: int | None = None,
 ) -> Transcript:
     """Resolve a reference result row back into the transcript the scanner saw.
 
@@ -48,6 +63,7 @@ async def resolve_input_reference(
             there `transcript_source_uri` is the transcript's original
             source (e.g. the `.eval` it was imported from), which may have
             moved or not be readable as a transcripts location at all.
+        max_bytes: Optional source size limit before sample parsing.
 
     Raises:
         ValueError: If `row` is not a reference row (`input_storage !=
@@ -57,29 +73,54 @@ async def resolve_input_reference(
             scan ran). Genuine read errors from the source (missing file,
             credentials, etc.) propagate as themselves.
     """
-    if row.get("input_storage") != "reference":
+    return await _read_input_reference(row, transcripts, max_bytes=max_bytes)
+
+
+async def _read_input_reference(
+    row: "Mapping[str, Any] | pd.Series[Any]",
+    transcripts: str | None,
+    *,
+    max_bytes: int | None,
+    source_type: Literal["database", "eval_log"] | None = None,
+) -> Transcript:
+    if _cell(row, "input_storage") != "reference":
         raise ValueError("row is not a reference (input_storage != 'reference')")
-    source_uri = transcripts or row.get("transcript_source_uri")
+    source_uri = transcripts or _cell(row, "transcript_source_uri")
     if not source_uri:
         raise ValueError("reference row has no transcript_source_uri to resolve from")
-    transcript_id = row.get("transcript_id")
+    transcript_id = _cell(row, "transcript_id")
     if not transcript_id:
         raise ValueError("reference row has no transcript_id to resolve from")
-    content_json = row.get("input_content")
-    # A DataFrame row surfaces NULL as NaN, which is truthy.
+    content_json = _cell(row, "input_content")
     content = (
         TranscriptContent.from_json(content_json)
-        if isinstance(content_json, str) and content_json
-        else TranscriptContent(messages="all", events="all", timeline=None)
+        if content_json
+        else TranscriptContent(messages="all", events="all", timeline="all")
     )
-    async with transcripts_from(str(source_uri)).reader() as reader:
-        async for info in reader.index():
-            if info.transcript_id == transcript_id:
-                return await reader.read(info, content)
-    raise ValueError(
-        f"transcript {transcript_id} not found in {source_uri} "
-        "(the source may have been replaced)"
-    )
+    for name in ("messages", "events", "timeline"):
+        value = getattr(content, name)
+        if value is None or value == "all" or (name == "timeline" and value is True):
+            continue
+        if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+            raise ValueError(f"invalid {name} filter in input_content")
+    if content.metadata is not None and not isinstance(content.metadata, bool):
+        raise ValueError("invalid metadata filter in input_content")
+    query = Query(where=[Column("transcript_id") == transcript_id])
+    async with transcripts_view(
+        str(source_uri), index_query=query, source_type=source_type
+    ) as view:
+        # Read the index to its end: an index left open is closed later by
+        # the garbage collector, in some other task.
+        infos = [info async for info in view.select(query)]
+        if not infos:
+            raise _InputReferenceNotFound(
+                f"transcript {transcript_id} not found in {source_uri} "
+                "(the source may have been replaced)"
+            )
+        # A read can return more than `content` asks for (an eval log's
+        # stored timelines); the scan filtered that out.
+        transcript = await view.read(infos[0], content, max_bytes=max_bytes)
+        return filter_transcript(transcript, content)
 
 
 def scan_status(scan_location: str) -> Status:
