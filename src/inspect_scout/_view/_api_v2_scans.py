@@ -35,7 +35,6 @@ from .._scanjob_config import ScanJobConfig
 from .._scanjobs import scan_jobs_view
 from .._scanresults import scan_results_arrow_async, scan_results_df_async
 from .._transcript.eval_log import JSON_COLUMNS
-from .._transcript.reference import InputReferenceUnavailable
 from ._api_v2_types import (
     ActiveScansResponse,
     DistinctRequest,
@@ -44,7 +43,7 @@ from ._api_v2_types import (
     ScansResponse,
     ScanStatus,
 )
-from ._input_reference import InputReferenceResolver
+from ._input_reference import InputReferenceResolver, InputReferenceUnavailable
 from ._pagination_helpers import build_pagination_context
 from ._server_common import InspectPydanticJSONResponse, decode_base64url
 from .invalidationTopics import notify_topics
@@ -62,6 +61,26 @@ _REFERENCE_COLUMNS = [
     "transcript_task_repeat",
     "input_content",
 ]
+
+
+def encode_scan_row_json(row: dict[str, Any]) -> str:
+    """Encode scan result columns as a JSON object.
+
+    Columns in ``_SCAN_JSON_COLUMNS`` are pre-serialized JSON strings in
+    parquet and are embedded raw to avoid double-encoding; other columns
+    are serialized with ``json.dumps()``.
+    """
+    parts: list[str] = []
+    for col, value in row.items():
+        if value is None:
+            serialized = "null"
+        elif col in _SCAN_JSON_COLUMNS and isinstance(value, str) and value:
+            serialized = value
+        else:
+            serialized = json.dumps(value)
+        parts.append(json.dumps(col) + ":" + serialized)
+    return "{" + ",".join(parts) + "}"
+
 
 # TODO: temporary simulation tracking currently running scans (by location path)
 _running_scans: set[str] = set()
@@ -376,14 +395,16 @@ def create_scans_router(
                 detail=f"Scanner '{scanner}' not found in scan results",
             )
 
-        resolve_input = "input" in requested
+        resolve_input = "input" in requested or "input_data" in requested
         fetch = (
             list(dict.fromkeys(requested + _REFERENCE_COLUMNS))
             if resolve_input
             else requested
         )
         try:
-            row = result.get_fields(scanner, "uuid", uuid, fetch)
+            row = await anyio.to_thread.run_sync(
+                result.get_fields, scanner, "uuid", uuid, fetch
+            )
         except (KeyError, ValueError) as err:
             raise HTTPException(
                 status_code=HTTP_404_NOT_FOUND,
@@ -391,40 +412,30 @@ def create_scans_router(
             ) from err
 
         values = {col: row[col] for col in requested}
-        input_error: dict[str, str] | None = None
-        # Parquet written before reference mode has no `input_storage`: inline.
         if resolve_input and row.get("input_storage") == "reference":
+            # A refusal must never expose stale inline values in a reference row.
+            resolved = None
             if input_reference_resolver is None:
-                input_error = {
+                values["input_error"] = {
                     "reason": "not_resolved",
                     "message": "This result's input is stored by reference, "
                     "and this server does not resolve references.",
                 }
             else:
+                reference = {key: row[key] for key in _REFERENCE_COLUMNS}
                 try:
-                    resolved = await input_reference_resolver.resolve(request, row)
-                    values["input"] = resolved.input
-                    if "input_data" in values:
-                        values["input_data"] = resolved.input_data
+                    resolved = await input_reference_resolver(
+                        request, reference, result.spec.transcripts
+                    )
                 except InputReferenceUnavailable as ex:
-                    input_error = {"reason": ex.reason, "message": ex.message}
-
-        # Build JSON manually: columns in JSON_COLUMNS are pre-serialized
-        # JSON strings in parquet and are embedded raw to avoid double-encoding.
-        parts: list[str] = []
-        for col, value in values.items():
-            if value is None:
-                serialized = "null"
-            elif col in _SCAN_JSON_COLUMNS and isinstance(value, str) and value:
-                serialized = value
-            else:
-                serialized = json.dumps(value)
-            parts.append(json.dumps(col) + ":" + serialized)
-        if input_error is not None:
-            parts.append('"input_error":' + json.dumps(input_error))
+                    values["input_error"] = {"reason": ex.reason, "message": ex.message}
+            if "input" in values:
+                values["input"] = resolved.input if resolved else None
+            if "input_data" in values:
+                values["input_data"] = resolved.input_data if resolved else None
 
         return Response(
-            content="{" + ",".join(parts) + "}",
+            content=encode_scan_row_json(values),
             media_type="application/json",
         )
 

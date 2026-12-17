@@ -1,122 +1,45 @@
-"""Resolving reference-mode scan inputs for the viewer API."""
+"""Reference-mode scanner inputs for live result details."""
 
-import contextvars
-import functools
-from logging import getLogger
-from typing import Any, Awaitable, Callable, Mapping, NamedTuple
+from collections.abc import Awaitable, Callable, Mapping
+from typing import Any, Literal, NamedTuple
 
-import anyio
-from inspect_ai._util._async import _anyio_run_released
 from starlette.requests import Request
 
-from .._scanner.result import _serialize_input
-from .._transcript.reference import (
-    InputReference,
-    InputReferenceUnavailable,
-    read_referenced_transcript,
-)
-
-logger = getLogger(__name__)
-
-InputReferenceLocator = Callable[[Request, InputReference], Awaitable[str]]
-"""Returns the location to read a reference from, or raises `InputReferenceUnavailable`.
-
-Row values are untrusted when a server shows scans other users wrote, so a
-multi-user host's locator must decide what the requesting user may read and
-return a location it has checked, never the row's URI as given.
-
-Return only `.eval` locations: `input_reference_max_bytes` bounds only those,
-and other locations use the transcripts index path, which is not server-safe.
-Raise `InputReferenceUnavailable` for row-level refusals; it is shown to the
-user with a 200. Any other exception propagates as a server error, deliberately,
-so an outage does not read as a refusal.
-"""
+from .._scanspec import ScanTranscripts
 
 
-async def source_uri_locator(request: Request, ref: InputReference) -> str:
-    """Locate a reference at the row's own `transcript_source_uri`.
+InputReferenceReason = Literal[
+    "not_resolved", "forbidden", "not_found", "too_large", "unavailable"
+]
+"""Why a reference row's input could not be shown."""
 
-    For single-user servers such as `scout view` only: the row's URI is read
-    with the server's credentials.
+
+class InputReferenceUnavailable(Exception):
+    """A reference row's input can't be resolved.
+
+    `message` is shown to the viewer's user, so it must not name URIs,
+    buckets or keys.
     """
-    if not ref.transcript_source_uri:
-        raise InputReferenceUnavailable(
-            "not_found", "The result row does not name its source transcript."
-        )
-    return ref.transcript_source_uri
+
+    def __init__(self, reason: InputReferenceReason, message: str) -> None:
+        super().__init__(message)
+        self.reason: InputReferenceReason = reason
+        self.message = message
 
 
 class ResolvedInput(NamedTuple):
-    """A resolved row's `input` and `input_data`.
-
-    Messages, events and ids match copy mode; top-level info carries identity
-    fields only.
-    """
+    """The two input columns as pre-serialized JSON, as stored in copy mode."""
 
     input: str
     input_data: str | None
 
 
-class InputReferenceResolver:
-    """Rebuilds the input of reference-mode result rows for the viewer.
+InputReferenceResolver = Callable[
+    [Request, Mapping[str, Any], ScanTranscripts | None], Awaitable[ResolvedInput]
+]
+"""Resolve the reference columns of a result row using the scan's transcript source.
 
-    Reads run in worker threads, each on a private event loop with a fresh
-    context, at most `concurrency` at a time, so a large parse neither blocks
-    the server's loop nor touches objects bound to it (it may be uvloop).
-    """
-
-    def __init__(
-        self,
-        locator: InputReferenceLocator,
-        *,
-        max_bytes: int | None = None,
-        concurrency: int = 2,
-    ) -> None:
-        self._locator = locator
-        self._max_bytes = max_bytes
-        self._limiter = anyio.CapacityLimiter(concurrency)
-
-    async def resolve(self, request: Request, row: Mapping[str, Any]) -> ResolvedInput:
-        """Resolve a reference row's input.
-
-        Raises:
-            InputReferenceUnavailable: The input can't be shown.
-        """
-        ref = InputReference.from_row(row)
-        location = await self._locator(request, ref)
-        try:
-            return await anyio.to_thread.run_sync(
-                self._read, location, ref, limiter=self._limiter
-            )
-        except InputReferenceUnavailable:
-            raise
-        except Exception as ex:
-            logger.warning(
-                "Unable to resolve the input of transcript %s",
-                ref.transcript_id,
-                exc_info=True,
-            )
-            raise InputReferenceUnavailable(
-                "unavailable", "The referenced input could not be read."
-            ) from ex
-
-    def _read(self, location: str, ref: InputReference) -> ResolvedInput:
-        # A fresh context: the request's copied context can hold the host's
-        # shared AsyncFilesystem, whose S3 client is bound to the server loop.
-        # `_anyio_run_released` drops anyio's per-loop state after the run,
-        # which would otherwise keep the loop and its result alive forever.
-        return contextvars.Context().run(
-            _anyio_run_released, functools.partial(self._read_async, location, ref)
-        )
-
-    async def _read_async(self, location: str, ref: InputReference) -> ResolvedInput:
-        transcript = await read_referenced_transcript(
-            location, ref, max_bytes=self._max_bytes
-        )
-        input_bytes, data_bytes = _serialize_input(
-            transcript, "transcript", pool_dedup=True
-        )
-        return ResolvedInput(
-            input_bytes.decode("utf-8"),
-            data_bytes.decode("utf-8") if data_bytes is not None else None,
-        )
+The host must authorize the source before reading it. Raise
+`InputReferenceUnavailable` for a user-visible refusal. Other exceptions
+propagate to the server's error handling.
+"""
