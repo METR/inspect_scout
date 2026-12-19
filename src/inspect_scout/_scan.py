@@ -56,7 +56,7 @@ from typing_extensions import Unpack
 
 from inspect_scout._concurrency._mp_common import set_log_level
 from inspect_scout._project import read_project
-from inspect_scout._scanjob import merge_project_into_scanjob
+from inspect_scout._scanjob import entries_by_scanner, merge_project_into_scanjob
 from inspect_scout._scanner.metrics import metrics_accumulators
 from inspect_scout._transcript.local_files_cache import (
     cleanup_task_files_cache,
@@ -1707,6 +1707,7 @@ def _resolve_validation(
         return {next(iter(scanjob.scanners)): validation}
     else:
         # dict/Mapping - validate keys and convert any string values
+        validation = entries_by_scanner(validation, scanjob._given_names)
         for s in validation.keys():
             if s not in scanjob.scanners:
                 raise ValueError(
